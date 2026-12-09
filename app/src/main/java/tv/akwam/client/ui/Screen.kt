@@ -20,6 +20,7 @@ import tv.akwam.client.data.Repo
 import tv.akwam.client.data.Store
 import tv.akwam.client.ui.ImageLoader
 import java.io.IOException
+import java.net.UnknownHostException
 
 /** Everything a screen is allowed to ask of the activity. */
 interface Host {
@@ -165,10 +166,22 @@ abstract class Screen(protected val host: Host) {
         }
     }
 
-    protected fun errorText(error: Throwable): String = when (error) {
-        is IOException ->
-            "تعذّر الاتصال بموقع أكوام.\nتحقّق من اتصال الإنترنت ثم أعد المحاولة."
-        else -> "حدث خطأ غير متوقع.\n${error.message.orEmpty()}"
+    protected fun errorText(error: Throwable): String {
+        // DNS failures (UnknownHostException, possibly wrapped) usually mean
+        // a filtering resolver — Private DNS / AdGuard DNS profiles, some
+        // ISP resolvers — is refusing the site, while generic IO errors are
+        // plain connectivity problems. The fix differs, so say which one.
+        val dnsFailure = generateSequence<Throwable>(error) { it.cause }
+            .any { it is UnknownHostException }
+        return when {
+            dnsFailure ->
+                "تعذّر الاتصال بموقع أكوام.\n" +
+                    "يبدو أن إعداد DNS في الجهاز يحجب الموقع (مثل Private DNS أو AdGuard DNS).\n" +
+                    "جرّب إيقافه مؤقتًا أو تغييره، ثم أعد المحاولة."
+            error is IOException ->
+                "تعذّر الاتصال بموقع أكوام.\nتحقّق من اتصال الإنترنت ثم أعد المحاولة."
+            else -> "حدث خطأ غير متوقع.\n${error.message.orEmpty()}"
+        }
     }
 
     /** A page with a vertical scroll view, horizontal padding and a state overlay. */

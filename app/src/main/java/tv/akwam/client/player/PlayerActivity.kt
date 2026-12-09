@@ -43,6 +43,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import tv.akwam.client.App
+import tv.akwam.client.data.ChainTls
 import tv.akwam.client.data.Diag
 import tv.akwam.client.data.Filter
 import tv.akwam.client.data.FilterConfig
@@ -174,6 +175,9 @@ class PlayerActivity : Activity() {
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
 
+    /** Loopback relay feeding [VideoView] via chain-completing TLS (see MediaRelay). */
+    private val relay = MediaRelay()
+
     private var mode = MODE_WEB
     private var pageUrl = ""
     private var watchUrl: String? = null
@@ -253,6 +257,7 @@ class PlayerActivity : Activity() {
         root.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         setContentView(root)
+        runCatching { relay.start() }
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -297,6 +302,7 @@ class PlayerActivity : Activity() {
                 it.destroy()
             }
         }
+        relay.stop()
         Diag.count("player.close")
         super.onDestroy()
     }
@@ -555,12 +561,90 @@ class PlayerActivity : Activity() {
             "Accept" to "*/*"
         )
         try {
-            view.setVideoURI(Uri.parse(source.url), headers)
+            // The platform media stack refuses the download hosts' incomplete
+            // TLS chains, so feed the player from the loopback relay (which
+            // completes the chain upstream) whenever it is available.
+            val relayUrl = if (relay.isRunning) {
+                runCatching { relay.urlFor(source.url, headers) }.getOrNull()
+            } else null
+            if (relayUrl != null) {
+                Diag.count("player.relay.native")
+                view.setVideoURI(Uri.parse(relayUrl))
+            } else {
+                view.setVideoURI(Uri.parse(source.url), headers)
+            }
             view.requestFocus()
             view.start()
         } catch (e: Exception) {
             Diag.log("player", "native uri failed: ${e.javaClass.simpleName}")
             handleNativeFailure()
+        }
+    }
+
+    /**
+     * Serves a direct-media request (an MP4 download) through [ChainTls] and
+     * hands the live upstream stream to the WebView, preserving status,
+     * range and length headers so seeking works. Returns null for anything
+     * that is not direct media, or when the upstream fetch fails — the
+     * WebView then loads the URL itself as before.
+     */
+    private fun interceptMedia(request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url ?: return null
+        if (!url.scheme.equals("https", ignoreCase = true)) return null
+        val host = url.host?.lowercase() ?: return null
+        if (host == "akwam.ss" || host == "www.akwam.ss" || host.startsWith("img-")) return null
+        val path = url.path?.lowercase().orEmpty()
+        val isMedia = path.endsWith(".mp4") || path.endsWith(".m4v") ||
+            path.endsWith(".webm") || path.endsWith(".mov") || path.contains("/download/")
+        if (!isMedia) return null
+
+        val reqHeaders = request.requestHeaders.orEmpty()
+        fun header(name: String): String? =
+            reqHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+        val upstreamHeaders = mutableMapOf<String, String>()
+        upstreamHeaders["User-Agent"] = header("User-Agent") ?: Http.UA
+        (watchUrl ?: pageUrl).takeIf { it.isNotBlank() }?.let {
+            upstreamHeaders["Referer"] = it
+        }
+        val range = header("Range")
+        val target = url.toString()
+        return runCatching {
+            val conn = ChainTls.open(target, upstreamHeaders, range)
+            val code = conn.responseCode
+            val stream = runCatching { conn.inputStream }.getOrNull() ?: conn.errorStream
+            if (stream == null) {
+                runCatching { conn.disconnect() }
+                return@runCatching null
+            }
+            val upstreamType = conn.contentType?.takeIf {
+                it.isNotBlank() && !it.contains("octet-stream", ignoreCase = true)
+            }
+            val mime = upstreamType ?: when {
+                path.endsWith(".webm") -> "video/webm"
+                path.endsWith(".mov") -> "video/quicktime"
+                else -> "video/mp4"
+            }
+            val headers = mutableMapOf<String, String>()
+            conn.getHeaderField("Content-Range")?.let { headers["Content-Range"] = it }
+            conn.getHeaderField("Accept-Ranges")?.let { headers["Accept-Ranges"] = it }
+            conn.getHeaderField("ETag")?.let { headers["ETag"] = it }
+            conn.getHeaderField("Last-Modified")?.let { headers["Last-Modified"] = it }
+            conn.getHeaderField("Access-Control-Allow-Origin")
+                ?.let { headers["Access-Control-Allow-Origin"] = it }
+            conn.contentLengthLong.takeIf { it >= 0 }
+                ?.let { headers["Content-Length"] = it.toString() }
+            val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: when (code) {
+                206 -> "Partial Content"
+                404 -> "Not Found"
+                else -> "OK"
+            }
+            Diag.count("player.mediaIntercept")
+            Diag.log("player", "media via ChainTls ${Diag.safeUrl(target)} -> $code")
+            WebResourceResponse(mime, null, code, reason, headers, stream)
+        }.getOrNull() ?: run {
+            Diag.log("player", "media intercept failed ${Diag.safeUrl(target)}")
+            null
         }
     }
 
@@ -596,7 +680,12 @@ class PlayerActivity : Activity() {
             view: WebView,
             request: WebResourceRequest
         ): WebResourceResponse? {
-            if (!filterActive || request.isForMainFrame) return null
+            if (destroyed || request.isForMainFrame) return null
+            // Direct-media hosts may present incomplete TLS chains that the
+            // WebView media stack rejects; serve those requests ourselves
+            // over a chain-completing connection (range requests included).
+            interceptMedia(request)?.let { return it }
+            if (!filterActive) return null
             val host = request.url?.host?.lowercase() ?: return null
             val rule = Filter.match(host, filterRules) ?: return null
             blockedThisLoad++
