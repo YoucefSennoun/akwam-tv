@@ -1,0 +1,21 @@
+# Build output
+build/
+app/build/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.idsig
+
+# Downloaded compiler/runtime jars
+.deps/
+
+# Editors and OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Diagnostics pulled from a device
+*-diag.txt

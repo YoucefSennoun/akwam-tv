@@ -1,0 +1,118 @@
+name: Build APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (for example 1.0.1)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install platform and build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - name: Cache compiler jars
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: akwam-deps-v1
+
+      - name: Fetch Kotlin/Jsoup jars
+        run: bash tools/fetch_deps.sh .deps
+
+      - name: Compute version
+        id: version
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            NAME="${GITHUB_REF_NAME#v}"
+          else
+            NAME="${{ inputs.version }}"
+          fi
+          NAME="${NAME:-1.0.0}"
+          NAME="${NAME#v}"
+          if [[ "$NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            CODE=$((10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]}))
+          else
+            CODE=1
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Building أكوام TV $NAME (versionCode $CODE)"
+
+      - name: Build signed APK
+        env:
+          AKWAM_VERSION_NAME: ${{ steps.version.outputs.name }}
+          AKWAM_VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: bash tools/build.sh
+
+      - name: Checksum
+        run: |
+          cd build
+          sha256sum akwam-tv.apk > akwam-tv.apk.sha256
+          cat akwam-tv.apk.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: akwam-tv-${{ steps.version.outputs.name }}
+          path: |
+            build/akwam-tv.apk
+            build/akwam-tv.apk.sha256
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.name }}
+          name: أكوام TV ${{ steps.version.outputs.name }}
+          body: |
+            ## أكوام TV ${{ steps.version.outputs.name }}
+
+            عميل Android TV غير رسمي لموقع [akwam.ss](https://akwam.ss).
+
+            ### التثبيت
+            1. نزّل `akwam-tv.apk` على التلفاز أو عبر `adb install -r akwam-tv.apk`.
+            2. افتح التطبيق من شاشة الألعاب/التطبيقات على Android TV.
+
+            التحديثات المستقبلية تُثبّت فوق النسخة الحالية بنفس مفتاح التوقيع.
+
+            ### التحقق
+            استخدم ملف `akwam-tv.apk.sha256` للتأكد من سلامة التنزيل.
+          files: |
+            build/akwam-tv.apk
+            build/akwam-tv.apk.sha256
+          draft: false
+          prerelease: false
