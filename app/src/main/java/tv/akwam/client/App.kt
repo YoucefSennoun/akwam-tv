@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.util.Log
 import android.webkit.CookieManager
+import tv.akwam.client.data.ChainTls
 import tv.akwam.client.data.Diag
 import tv.akwam.client.data.Filter
 import tv.akwam.client.data.Http
@@ -39,6 +40,7 @@ class App : Application() {
         images.quality = prefs.imageQuality
         Diag.setVerbose(prefs.verboseLogging)
         Diag.sink = { line -> Log.d("AkwamTV", line) }
+        ChainTls.logger = { line -> Diag.log("tls", line) }
 
         // Share the WebView cookie jar with the small HTTP client. Cloudflare
         // puts its clearance cookie there after the player page loads; without

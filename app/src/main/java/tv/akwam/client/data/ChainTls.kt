@@ -39,6 +39,18 @@ object ChainTls {
     private const val AIA_TIMEOUT_MS = 10_000
     private const val MAX_CHAIN_HOPS = 5
 
+    /**
+     * Optional diagnostics hook installed by the app (the diag ring).
+     * Null in desktop tests. Failure reasons land here so a refused
+     * connection can be told apart from a missing source in the field.
+     */
+    @Volatile
+    var logger: ((String) -> Unit)? = null
+
+    private fun log(message: String) {
+        runCatching { logger?.invoke(message) }
+    }
+
     /** Validated intermediates (or roots) keyed by issuer distinguished name. */
     private val issuerCache = ConcurrentHashMap<String, X509Certificate>()
 
@@ -94,6 +106,7 @@ object ChainTls {
                 .filterIsInstance<X509TrustManager>()
                 .flatMap { it.acceptedIssuers?.toList().orEmpty() }
         }.getOrDefault(emptyList())
+        log("platform trust anchors loaded: ${list.size}")
         cachedAnchors = list
         return list
     }
@@ -136,7 +149,11 @@ object ChainTls {
                 CertificateFactory.getInstance("X.509").generateCertificate(input)
                     as? X509Certificate
             }
-        }.getOrNull() ?: return null
+        }.getOrNull()
+        if (fetched == null) {
+            log("AIA issuer fetch failed for ${cert.issuerX500Principal.name}")
+            return null
+        }
         if (fetched.subjectX500Principal != cert.issuerX500Principal) return null
         issuerCache[issuerName] = fetched
         return fetched
@@ -246,6 +263,20 @@ object ChainTls {
                 }
                 return
             }
+            // Pinned chain first: older Android 10 boxes may lack the 2021
+            // Sectigo R46 root in their trust store, which would make the
+            // anchor check below fail even for a perfectly valid chain.
+            val bundled = ChainTlsBundled.intermediate
+            if (bundled != null && bundled.subjectX500Principal == leaf.issuerX500Principal) {
+                bundled.checkValidity()
+                verify(leaf, bundled, "leaf signature (bundled intermediate)")
+                if (!bundledChainValid()) {
+                    log("bundled intermediate does not verify against bundled root")
+                    throw CertificateException("bundled intermediate does not verify against bundled root")
+                }
+                log("accepted ${leaf.subjectX500Principal.name} via bundled intermediate")
+                return
+            }
             val intermediate = fetchIssuer(leaf)
                 ?: throw CertificateException(
                     "server presented only a leaf certificate and no AIA issuer could be fetched"
@@ -253,8 +284,26 @@ object ChainTls {
             intermediate.checkValidity()
             verify(leaf, intermediate, "leaf signature")
             if (!chainsToAnchor(intermediate)) {
+                log(
+                    "intermediate ${intermediate.subjectX500Principal.name} does not chain " +
+                        "to platform anchors (${anchors().size} loaded)"
+                )
                 throw CertificateException("fetched intermediate does not chain to a trusted root")
             }
+        }
+
+        @Volatile
+        private var bundledValid: Boolean? = null
+
+        /** True when the bundled intermediate is signed by the bundled root. */
+        private fun bundledChainValid(): Boolean {
+            bundledValid?.let { return it }
+            val intermediate = ChainTlsBundled.intermediate
+            val root = ChainTlsBundled.root
+            val ok = intermediate != null && root != null &&
+                runCatching { intermediate.verify(root.publicKey) }.isSuccess
+            bundledValid = ok
+            return ok
         }
 
         private fun verify(leaf: X509Certificate, issuer: X509Certificate, what: String) {
