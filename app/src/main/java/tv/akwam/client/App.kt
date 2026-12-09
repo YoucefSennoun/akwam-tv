@@ -40,7 +40,16 @@ class App : Application() {
         images.quality = prefs.imageQuality
         Diag.setVerbose(prefs.verboseLogging)
         Diag.sink = { line -> Log.d("AkwamTV", line) }
-        ChainTls.logger = { line -> Diag.log("tls", line) }
+        ChainTls.logger = { line ->
+            // Failures are always recorded; successes only under verbose
+            // logging, so the bounded diag ring is not flooded by every
+            // successful handshake.
+            if (line.contains("fail") || line.contains("does not")) {
+                Diag.important("tls", line)
+            } else {
+                Diag.log("tls", line)
+            }
+        }
 
         // Share the WebView cookie jar with the small HTTP client. Cloudflare
         // puts its clearance cookie there after the player page loads; without

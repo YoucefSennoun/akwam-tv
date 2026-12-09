@@ -160,8 +160,14 @@ class MediaRelay {
                 if (length >= 0) responseHeaders["Content-Length"] = length.toString()
                 writeResponse(out, code, reason(code, conn.responseMessage), responseHeaders, body)
                 Diag.count("player.relay")
+                if (code >= 400) {
+                    Diag.important(
+                        "relay",
+                        "upstream HTTP $code for ${Diag.safeUrl(ticket.upstream)}"
+                    )
+                }
             } catch (e: Exception) {
-                Diag.log("relay", "request failed: ${e.javaClass.simpleName}")
+                Diag.important("relay", "request failed: ${e.javaClass.simpleName}: ${e.message}")
                 runCatching {
                     writeResponse(
                         socket.getOutputStream(), 502, "Bad Gateway",

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Cleartext is refused everywhere except the loopback relay that feeds the
+    native player (MediaRelay on 127.0.0.1). The explicit loopback permit
+    matters on API 29+, where the platform may refuse even loopback HTTP
+    from the media stack for apps targeting API 28 or higher.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
