@@ -177,6 +177,9 @@ class PlayerActivity : Activity() {
     /** Loopback relay feeding [VideoView] via chain-completing TLS (see MediaRelay). */
     private val relay = MediaRelay()
 
+    /** Direct MP4 URLs in watch-page HTML (source elements, JSON-LD, share intents). */
+    private val mediaUrlRegex = Regex("https://[A-Za-z0-9.-]+/download/[^\"'\\s<>]*\\.mp4")
+
     private var mode = MODE_WEB
     private var pageUrl = ""
     private var watchUrl: String? = null
@@ -343,7 +346,9 @@ class PlayerActivity : Activity() {
             setSaveFormData(false)
             setSavePassword(false)
             setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            // Loopback relay media on an https page needs mixed-content
+            // compatibility; everything else on the page is https anyway.
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             setGeolocationEnabled(false)
             allowFileAccess = false
             allowContentAccess = false
@@ -580,6 +585,54 @@ class PlayerActivity : Activity() {
         }
     }
 
+    /**
+     * Intercepts the main-frame load of the site's /watch/ page, rewrites
+     * every direct MP4 URL in the HTML to a loopback [MediaRelay] URL, and
+     * hands the modified page back. The browser then fetches media from the
+     * relay (chain-completing TLS upstream) instead of asking its own
+     * network stack to validate the download hosts' incomplete chains —
+     * which Android Chromium, like MediaPlayer, refuses to do, leaving the
+     * player buffering forever. Subresource requests themselves are never
+     * intercepted (that broke range playback on old WebViews).
+     */
+    private fun interceptWatchPage(request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url ?: return null
+        if (!url.scheme.equals("https", ignoreCase = true)) return null
+        val host = url.host?.lowercase() ?: return null
+        if (host != "akwam.ss" && host != "www.akwam.ss") return null
+        if (!url.path?.lowercase().orEmpty().startsWith("/watch/")) return null
+        if (!relay.isRunning) return null
+        val target = url.toString()
+        val html = runCatching { Http.get(target) }.getOrNull() ?: run {
+            Diag.important("player", "watch html fetch failed ${Diag.safeUrl(target)}")
+            return null
+        }
+        val urls = mediaUrlRegex.findAll(html).map { it.value }.toSet()
+        if (urls.isEmpty()) return null
+        var rewritten = html
+        for (source in urls) {
+            val loop = relay.urlFor(
+                source,
+                mapOf(
+                    "Referer" to target,
+                    "User-Agent" to Http.UA,
+                    "Accept" to "*/*"
+                )
+            )
+            rewritten = rewritten.replace(source, loop)
+        }
+        Diag.count("player.htmlRewrite")
+        Diag.log("player", "watch html rewritten urls=${urls.size} ${Diag.safeUrl(target)}")
+        return WebResourceResponse(
+            "text/html",
+            "utf-8",
+            200,
+            "OK",
+            mapOf("Content-Type" to "text/html; charset=utf-8"),
+            ByteArrayInputStream(rewritten.toByteArray(Charsets.UTF_8))
+        )
+    }
+
     private fun currentLoadStarted() {
         inError = false
         blockedThisLoad = 0
@@ -612,11 +665,13 @@ class PlayerActivity : Activity() {
             view: WebView,
             request: WebResourceRequest
         ): WebResourceResponse? {
-            if (destroyed || request.isForMainFrame) return null
-            // NOTE: direct-media requests are deliberately NOT intercepted
-            // here. QRMZI (which works on the same TV boxes) lets the WebView
-            // load streams itself; serving media through
-            // shouldInterceptRequest broke range playback on old WebViews.
+            if (destroyed) return null
+            if (request.isForMainFrame) return interceptWatchPage(request)
+            // Subresource media requests are deliberately NOT intercepted
+            // here: serving streams through a WebResourceResponse broke
+            // range playback on old WebViews. Instead the watch page HTML
+            // itself is rewritten (see interceptWatchPage) so the browser
+            // fetches media from the loopback relay like any other URL.
             if (!filterActive) return null
             val host = request.url?.host?.lowercase() ?: return null
             val rule = Filter.match(host, filterRules) ?: return null
