@@ -145,8 +145,8 @@ class SettingsScreen(host: Host) : Screen(host) {
 
         playerRow = row(
             "محرّك التشغيل",
-            "«الموقع» يشغّل صفحة المشاهدة الرسمية داخل التطبيق (الافتراضي). " +
-                "«مدمج» يشغّل ملف MP4 مباشر عند توفره."
+            "«مدمج» يشغّل ملف MP4 مباشرة عبر مرحّل محلي (الافتراضي، الأكثر توافقًا " +
+                "مع أجهزة Android 10). «الموقع» يشغّل صفحة المشاهدة الرسمية داخل التطبيق."
         ) {
             prefs.playerMode = if (prefs.playerMode == 0) 1 else 0
             refresh()
@@ -313,7 +313,7 @@ class SettingsScreen(host: Host) : Screen(host) {
         ad.highlight = prefs.adFilterEnabled && !prefs.adFilterAutoDisabled
 
         playerRow?.value = if (prefs.playerMode == 0) "الموقع (WebView)" else "مدمج (MP4)"
-        playerRow?.highlight = prefs.playerMode == 0
+        playerRow?.highlight = prefs.playerMode == 1
 
         preferredQualityRow?.value = if (prefs.preferredQuality == "auto") "تلقائي" else prefs.preferredQuality
         preferredQualityRow?.highlight = prefs.preferredQuality != "auto"

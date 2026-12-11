@@ -126,10 +126,29 @@ class MediaRelay {
                 val token = path.split('/').getOrNull(2)
                 val ticket = token?.let { tickets[it] }
                 val out: OutputStream = socket.getOutputStream()
+
+                // The rewritten watch page is served from https://akwam.ss and
+                // fetches media from http://127.0.0.1. Chromium treats that as
+                // a public-origin request into the local network and, on newer
+                // WebViews, requires a Private Network Access preflight. Answer
+                // it here; the native player needs none of this.
+                if (method == "OPTIONS") {
+                    writeResponse(
+                        out, 204, "No Content",
+                        corsHeaders(headers["access-control-request-headers"]),
+                        null
+                    )
+                    Diag.count("relay.preflight")
+                    return
+                }
+
                 if (ticket == null) {
                     writeResponse(
                         out, 404, "Not Found",
-                        mapOf("Content-Type" to "text/plain", "Content-Length" to "0"),
+                        corsHeaders() + mapOf(
+                            "Content-Type" to "text/plain",
+                            "Content-Length" to "0"
+                        ),
                         null
                     )
                     return
@@ -146,16 +165,17 @@ class MediaRelay {
                 val code = conn.responseCode
                 val body = if (method == "HEAD") null else
                     runCatching { conn.inputStream }.getOrNull() ?: conn.errorStream
-                val responseHeaders = HashMap<String, String>()
-                val contentType = conn.contentType?.takeIf { it.isNotBlank() }
-                    ?: guessType(ticket.upstream)
-                responseHeaders["Content-Type"] = contentType
+                val responseHeaders = corsHeaders()
+                // The download hosts answer application/octet-stream; media
+                // elements and demuxers prefer the real type from the path.
+                val guessed = guessType(ticket.upstream)
+                responseHeaders["Content-Type"] =
+                    if (guessed != "application/octet-stream") guessed
+                    else conn.contentType?.takeIf { it.isNotBlank() } ?: guessed
                 conn.getHeaderField("Content-Range")?.let { responseHeaders["Content-Range"] = it }
                 conn.getHeaderField("Accept-Ranges")?.let { responseHeaders["Accept-Ranges"] = it }
                 conn.getHeaderField("ETag")?.let { responseHeaders["ETag"] = it }
                 conn.getHeaderField("Last-Modified")?.let { responseHeaders["Last-Modified"] = it }
-                conn.getHeaderField("Access-Control-Allow-Origin")
-                    ?.let { responseHeaders["Access-Control-Allow-Origin"] = it }
                 val length = conn.contentLengthLong
                 if (length >= 0) responseHeaders["Content-Length"] = length.toString()
                 writeResponse(out, code, reason(code, conn.responseMessage), responseHeaders, body)
@@ -179,6 +199,27 @@ class MediaRelay {
                 runCatching { upstream?.disconnect() }
             }
         }
+    }
+
+    /**
+     * Headers that make the loopback relay usable from a page served over
+     * https. `Access-Control-Allow-Private-Network` answers Chromium's
+     * Private Network Access check for a public origin reaching 127.0.0.1;
+     * the native media stack ignores all of them.
+     */
+    private fun corsHeaders(requestedHeaders: String? = null): MutableMap<String, String> {
+        val h = HashMap<String, String>()
+        h["Access-Control-Allow-Origin"] = "*"
+        h["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
+        h["Access-Control-Allow-Headers"] =
+            requestedHeaders?.takeIf { it.isNotBlank() } ?: "Range, Origin, Accept, Content-Type"
+        h["Access-Control-Expose-Headers"] =
+            "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified"
+        h["Access-Control-Allow-Private-Network"] = "true"
+        h["Access-Control-Max-Age"] = "600"
+        h["Timing-Allow-Origin"] = "*"
+        h["Vary"] = "Origin"
+        return h
     }
 
     private fun writeResponse(

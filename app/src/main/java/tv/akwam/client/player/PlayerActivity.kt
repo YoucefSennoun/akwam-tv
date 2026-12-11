@@ -83,7 +83,7 @@ class PlayerActivity : Activity() {
         /** Resume point in milliseconds; 0 means "from the beginning". */
         const val EXTRA_START_MS = "start_ms"
 
-        /** 0 = WebView (default), 1 = native VideoView. */
+        /** 0 = site WebView, 1 = native VideoView (default). */
         const val EXTRA_MODE = "player_mode"
         const val EXTRA_WATCH = "watch_url"
         const val EXTRA_QUALITY = "quality"
@@ -92,6 +92,7 @@ class PlayerActivity : Activity() {
         private const val MODE_NATIVE = 1
         private const val PERSIST_INTERVAL_MS = 10_000L
         private const val SEEK_STEP_SECONDS = 10
+        private const val NATIVE_PREPARE_TIMEOUT_MS = 30_000L
 
         private const val JS_STATE =
             "(function(){try{var vs=document.querySelectorAll('video');" +
@@ -204,6 +205,9 @@ class PlayerActivity : Activity() {
     private var rendererGone = false
     private var triedNativeFallback = false
 
+    /** Watch pages (servers) tried by the native engine during this playback. */
+    private var triedServers = 0
+
     private var filterActive = false
     private var filterRules = Filter.Config()
     private var blockedThisLoad = 0
@@ -217,7 +221,7 @@ class PlayerActivity : Activity() {
         title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         seriesUrl = intent.getStringExtra(EXTRA_SERIES)
         startMs = intent.getLongExtra(EXTRA_START_MS, 0L).coerceAtLeast(0L)
-        mode = if (intent.getIntExtra(EXTRA_MODE, MODE_WEB) == MODE_NATIVE) MODE_NATIVE else MODE_WEB
+        mode = if (intent.getIntExtra(EXTRA_MODE, MODE_NATIVE) == MODE_NATIVE) MODE_NATIVE else MODE_WEB
         watchUrl = intent.getStringExtra(EXTRA_WATCH)
         preferredQuality = intent.getStringExtra(EXTRA_QUALITY) ?: app.prefs.preferredQuality
         if (preferredQuality.isBlank()) preferredQuality = "auto"
@@ -370,6 +374,8 @@ class PlayerActivity : Activity() {
             isFocusable = false
             isFocusableInTouchMode = false
             setOnPreparedListener { player ->
+                main.removeCallbacks(prepareTimeout)
+                Diag.count("player.native.prepared")
                 player.setScreenOnWhilePlaying(true)
                 val target = if (startMs >= Playback.MIN_RESUME_MS) startMs else 0L
                 if (target > 0) {
@@ -390,6 +396,7 @@ class PlayerActivity : Activity() {
                 persistProgress()
             }
             setOnErrorListener { _, what, extra ->
+                main.removeCallbacks(prepareTimeout)
                 Diag.count("player.native.error")
                 Diag.important("player", "native error what=$what extra=$extra")
                 handleNativeFailure()
@@ -404,6 +411,7 @@ class PlayerActivity : Activity() {
 
     private fun switchToWeb(reason: String?) {
         if (destroyed) return
+        main.removeCallbacks(prepareTimeout)
         mode = MODE_WEB
         video?.let {
             runCatching { it.stopPlayback() }
@@ -421,6 +429,8 @@ class PlayerActivity : Activity() {
         blockedThisLoad = 0
         filterRelaxed = false
         rendererGone = false
+        triedServers = 0
+        triedNativeFallback = false
         showLoading("جارٍ تجهيز المشغّل…")
         hint.text = title
         filterRules = Filter.build(
@@ -504,33 +514,44 @@ class PlayerActivity : Activity() {
         mode = MODE_NATIVE
         ensureNative()
         showLoading("جارٍ تجهيز المشغّل المدمج…")
+        val startOption = optionIndex
         scope.launch {
             var found: List<VideoSource> = emptyList()
             var foundUrl = target
-            var foundIndex = optionIndex
+            var foundIndex = startOption
             val attempts = if (options.isEmpty()) 1 else minOf(options.size, 4)
             for (i in 0 until attempts) {
                 if (destroyed) return@launch
-                val candidate = if (options.isEmpty()) target else options[(optionIndex + i) % options.size].url
-                val html = runCatching { app.repo.watchHtml(candidate) }.getOrNull() ?: continue
+                val candidate = if (options.isEmpty()) target else options[(startOption + i) % options.size].url
+                // Always refetch: the site's media URLs are time-limited, so a
+                // cached watch page can contain tokens that already expired.
+                val html = runCatching { app.repo.watchHtml(candidate, force = true) }.getOrNull()
+                if (html == null) {
+                    Diag.important("player", "watch fetch failed ${Diag.safeUrl(candidate)}")
+                    continue
+                }
                 val list = runCatching { Parsers.videoSources(html) }.getOrDefault(emptyList())
                 if (list.isNotEmpty()) {
                     found = list
                     foundUrl = candidate
-                    foundIndex = if (options.isEmpty()) 0 else (optionIndex + i) % options.size
+                    foundIndex = if (options.isEmpty()) 0 else (startOption + i) % options.size
                     break
                 }
+                Diag.important("player", "no sources in ${Diag.safeUrl(candidate)}")
             }
             if (destroyed) return@launch
             sources = found
+            sourceIndex = 0
             if (found.isEmpty()) {
                 triedNativeFallback = true
-                switchToWeb("لم نجد مصدرًا مباشرًا، جرّبنا المشغّل المدمج داخل المتصفح")
+                switchToWeb("لم نجد مصدرًا مباشرًا، جرّبنا مشغّل الموقع")
                 return@launch
             }
             watchUrl = foundUrl
             optionIndex = foundIndex
             sourceIndex = chooseSource(found, preferredQuality)
+            Diag.count("player.native.sources", found.size.toLong())
+            Diag.log("player", "native sources=${found.size} pick=${found[sourceIndex].quality}")
             playSource(found[sourceIndex])
         }
     }
@@ -551,14 +572,18 @@ class PlayerActivity : Activity() {
             showError("لا يوجد رابط مشاهدة صالح.")
             return
         }
+        sourceIndex = sources.indexOf(source).coerceAtLeast(0)
         currentLoadStarted()
         startMs = if (startMs >= Playback.MIN_RESUME_MS) startMs else 0L
         playSourceInternal(view, source, target)
     }
 
     private fun playSourceInternal(view: VideoView, source: VideoSource, referer: String) {
-        showLoading("جارٍ تحميل الفيديو…")
+        showLoading("جارٍ تحميل الفيديو… (${source.label})")
+        main.removeCallbacks(prepareTimeout)
         view.stopPlayback()
+        // The relay is started in onCreate; restart it if the socket was lost.
+        if (!relay.isRunning) runCatching { relay.start() }
         val headers = mapOf(
             "Referer" to referer,
             "User-Agent" to Http.UA,
@@ -575,14 +600,29 @@ class PlayerActivity : Activity() {
                 Diag.count("player.relay.native")
                 view.setVideoURI(Uri.parse(relayUrl))
             } else {
+                Diag.important("player", "relay unavailable, trying direct uri")
                 view.setVideoURI(Uri.parse(source.url), headers)
             }
             view.requestFocus()
             view.start()
+            armPrepareTimeout()
         } catch (e: Exception) {
-            Diag.log("player", "native uri failed: ${e.javaClass.simpleName}")
+            Diag.important("player", "native uri failed: ${e.javaClass.simpleName}: ${e.message}")
             handleNativeFailure()
         }
+    }
+
+    /** Gives a slow box time to open and prepare the stream before retrying. */
+    private fun armPrepareTimeout() {
+        main.removeCallbacks(prepareTimeout)
+        main.postDelayed(prepareTimeout, NATIVE_PREPARE_TIMEOUT_MS)
+    }
+
+    private val prepareTimeout = Runnable {
+        if (destroyed || inError || mode != MODE_NATIVE) return@Runnable
+        Diag.count("player.native.timeout")
+        Diag.important("player", "native prepare timeout ${sourceIndex + 1}/${sources.size}")
+        handleNativeFailure()
     }
 
     /**
@@ -818,13 +858,34 @@ class PlayerActivity : Activity() {
 
     private fun handleNativeFailure() {
         if (destroyed) return
+        main.removeCallbacks(prepareTimeout)
+        // 1) Try the other quality/source on the same watch page (720p → 480p).
+        if (sourceIndex + 1 < sources.size) {
+            sourceIndex++
+            Diag.count("player.native.nextSource")
+            Diag.log("player", "native next source ${sources[sourceIndex].quality}")
+            playSourceInternal(video ?: ensureNative(), sources[sourceIndex], watchUrl ?: pageUrl)
+            return
+        }
+        // 2) Try another watch server/quality, refetching its sources.
+        if (options.size > 1 && triedServers + 1 < options.size) {
+            triedServers++
+            optionIndex = (optionIndex + 1) % options.size
+            Diag.count("player.native.nextServer")
+            Diag.log("player", "native next server ${Diag.safeUrl(options[optionIndex].url)}")
+            sources = emptyList()
+            sourceIndex = 0
+            loadNative(options[optionIndex].url)
+            return
+        }
+        // 3) Fall back to the site's own player once, then show an error.
         if (!triedNativeFallback) {
             triedNativeFallback = true
             Diag.count("player.native.fallback")
-            switchToWeb("تعذّر التشغيل المدمج، تم التحويل إلى مشغّل الموقع")
+            switchToWeb("تعذّر التشغيل المدمج، جرّب مشغّل الموقع")
             return
         }
-        showError("تعذّر تشغيل هذا المصدر المباشر.")
+        showError("تعذّر تشغيل هذا المصدر المباشر. جرّب جودة أخرى.")
     }
 
     private fun retry() {
@@ -931,6 +992,8 @@ class PlayerActivity : Activity() {
                         watchUrl = option.url
                         preferredQuality = option.quality
                         startMs = if (lastPosMs > 0) lastPosMs else startMs
+                        triedServers = 0
+                        triedNativeFallback = false
                         hideQualityPanel()
                         if (mode == MODE_NATIVE) loadNative(option.url) else loadWeb()
                     }

@@ -45,13 +45,24 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putInt(KEY_IMAGE_QUALITY, value.coerceIn(0, 1)).apply()
 
     /**
-     * Playback engine. WebView is the default because it keeps the site's own
-     * player, servers and cookies. The native engine is the optional fallback
-     * for the direct MP4 sources the site publishes.
+     * Playback engine. The native engine is the default: it is the only path
+     * that works on Android 10 boxes whose media/WebView stacks reject the
+     * download hosts' incomplete TLS chains, because it feeds the player from
+     * the loopback relay. The site's own player remains available as an
+     * option in Settings.
      */
     var playerMode: Int
-        get() = sp.getInt(KEY_PLAYER_MODE, MODE_WEB)
+        get() = sp.getInt(KEY_PLAYER_MODE, MODE_NATIVE)
         set(value) = sp.edit().putInt(KEY_PLAYER_MODE, value.coerceIn(0, 1)).apply()
+
+    /**
+     * One-shot migration marker. Installations that stored the old WebView
+     * default are switched to the native engine once on upgrade; a later
+     * manual choice is respected because this rev never changes again.
+     */
+    var engineRev: Int
+        get() = sp.getInt(KEY_ENGINE_REV, 0)
+        set(value) = sp.edit().putInt(KEY_ENGINE_REV, value).apply()
 
     /** "720p" / "480p" / "auto" — passed to the player's quality picker. */
     var preferredQuality: String
@@ -66,6 +77,10 @@ class Prefs(context: Context) {
         const val MODE_WEB = 0
         const val MODE_NATIVE = 1
 
+        /** Bump only when the engine default must be re-applied to everyone. */
+        const val ENGINE_REV = 1
+
+        private const val KEY_ENGINE_REV = "engine_rev"
         private const val KEY_AD_FILTER = "ad_filter"
         private const val KEY_AD_FILTER_AUTO_OFF = "ad_filter_auto_off"
         private const val KEY_FILTER_REV = "filter_rev"

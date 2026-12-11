@@ -33,6 +33,14 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        // The site's WebView player cannot play the download hosts' streams on
+        // Android 10 devices (incomplete TLS chains), so the native engine is
+        // the default. Force it once for installs that still stored the old
+        // WebView choice; a later manual change in Settings is preserved.
+        if (prefs.engineRev < Prefs.ENGINE_REV) {
+            prefs.playerMode = Prefs.MODE_NATIVE
+            prefs.engineRev = Prefs.ENGINE_REV
+        }
         store = Store(this)
         repo = Repo(store)
         images = ImageLoader(this)
