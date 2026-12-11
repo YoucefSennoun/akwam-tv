@@ -17,6 +17,7 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -35,7 +36,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -66,7 +66,7 @@ import java.io.ByteArrayInputStream
  *   CSS is injected to make the video fill the screen and hide the page chrome;
  *   no stream URL is extracted.
  * * **Native.** The watch page is fetched with the shared cookie jar and the
- *   direct MP4 `<source>` elements are played by `VideoView`. Useful when the
+ *   direct MP4 `<source>` elements are played by the native TextureView player. Useful when the
  *   embedded player is heavy or broken on the 1 GB box.
  *
  * The D-pad always has a native control bar: play/pause, ±10 s, quality,
@@ -83,7 +83,7 @@ class PlayerActivity : Activity() {
         /** Resume point in milliseconds; 0 means "from the beginning". */
         const val EXTRA_START_MS = "start_ms"
 
-        /** 0 = site WebView, 1 = native VideoView (default). */
+        /** 0 = site WebView, 1 = native player (default). */
         const val EXTRA_MODE = "player_mode"
         const val EXTRA_WATCH = "watch_url"
         const val EXTRA_QUALITY = "quality"
@@ -113,12 +113,59 @@ class PlayerActivity : Activity() {
                 "for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}}" +
                 "catch(e){}})()"
 
-        private const val JS_FULLSCREEN =
-            "(function(){try{var v=document.querySelector('video');" +
-                "if(v&&v.requestFullscreen){v.requestFullscreen();return 'html5';}" +
-                "var p=document.querySelector('.plyr');" +
-                "if(p&&p.requestFullscreen){p.requestFullscreen();return 'plyr';}}catch(e){}" +
-                "return 'none';})()"
+        /**
+         * Deterministic fullscreen for the site player.
+         *
+         * `requestFullscreen()` needs a real gesture inside the page; a press
+         * on one of our native buttons does not count, so Chromium silently
+         * refuses it. Instead the video and its ancestor chain are pinned to
+         * the viewport with inline styles (surviving transforms/clipping and
+         * the site's own containers), the page chrome is hidden, and the
+         * original inline styles are restored on exit.
+         *
+         * mode: 1 enter, 0 exit, -1 toggle.
+         */
+        private fun jsFullscreen(mode: Int): String =
+            "(function(mode){try{" +
+                "var fn=window.__akwamFs;" +
+                "if(!fn){fn=window.__akwamFs=function(mode){try{" +
+                "var v=document.querySelector('video');if(!v)return 'none';" +
+                "var root=document.documentElement;" +
+                "var want=mode<0?!root.classList.contains('akwam-tv-fs'):mode>0;" +
+                "if(!want){" +
+                "root.classList.remove('akwam-tv-fs');" +
+                "var all=document.querySelectorAll('[data-akwam-fs],[data-akwam-fs-hide]');" +
+                "for(var i=0;i<all.length;i++){var el=all[i];" +
+                "el.style.cssText=el.getAttribute('data-akwam-fs')||el.getAttribute('data-akwam-fs-hide')||'';" +
+                "el.removeAttribute('data-akwam-fs');el.removeAttribute('data-akwam-fs-hide');}" +
+                "return 'off';}" +
+                "root.classList.add('akwam-tv-fs');" +
+                "var el=v,guard=0;" +
+                "while(el&&el!==document.body&&guard++<50){" +
+                "if(!el.hasAttribute('data-akwam-fs')){el.setAttribute('data-akwam-fs',el.style.cssText||'');}" +
+                "el.style.setProperty('position','fixed','important');" +
+                "el.style.setProperty('inset','0','important');" +
+                "el.style.setProperty('width','100vw','important');" +
+                "el.style.setProperty('height','100vh','important');" +
+                "el.style.setProperty('max-width','none','important');" +
+                "el.style.setProperty('max-height','none','important');" +
+                "el.style.setProperty('margin','0','important');" +
+                "el.style.setProperty('padding','0','important');" +
+                "el.style.setProperty('border','0','important');" +
+                "el.style.setProperty('transform','none','important');" +
+                "el.style.setProperty('filter','none','important');" +
+                "el.style.setProperty('overflow','hidden','important');" +
+                "el.style.setProperty('background','#000','important');" +
+                "el.style.setProperty('z-index','2147483647','important');" +
+                "var p=el.parentElement;" +
+                "if(p){var kids=p.children;for(var j=0;j<kids.length;j++){var k=kids[j];" +
+                "if(k!==el){" +
+                "if(!k.hasAttribute('data-akwam-fs-hide')){k.setAttribute('data-akwam-fs-hide',k.style.cssText||'');}" +
+                "k.style.setProperty('display','none','important');}}}" +
+                "el=p;}" +
+                "v.style.setProperty('object-fit','contain','important');" +
+                "return 'on';}catch(e){return 'none';}};}" +
+                "return fn(mode);}catch(e){return 'none';}})($mode)"
 
         private fun jsSeekTo(ms: Long): String =
             "(function(t){try{var vs=document.querySelectorAll('video');" +
@@ -137,10 +184,9 @@ class PlayerActivity : Activity() {
                 "body>header,body>footer,.site-header,.site-footer,.navbar,.main-header," +
                 ".entry-header,.breadcrumb,.comments,#comments,.widget,.sidebar," +
                 ".social,.share,.ads,.ad,.adsbygoogle{display:none!important;}" +
-                "video{width:100vw!important;height:100vh!important;max-width:100vw!important;" +
-                "max-height:100vh!important;object-fit:contain!important;background:#000!important;}" +
-                ".plyr,.plyr__video-wrapper,#player,.player{width:100vw!important;height:100vh!important;" +
-                "max-width:100vw!important;max-height:100vh!important;}" +
+                "video{background:#000!important;}" +
+                "html.akwam-tv-fs,html.akwam-tv-fs body{overflow:hidden!important;" +
+                "background:#000!important;margin:0!important;padding:0!important;}" +
                 "*{scrollbar-width:none!important;}"
     }
 
@@ -171,11 +217,14 @@ class PlayerActivity : Activity() {
     private var qualityShown = false
 
     private var web: WebView? = null
-    private var video: VideoView? = null
+    private var video: NativeVideoView? = null
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
 
-    /** Loopback relay feeding [VideoView] via chain-completing TLS (see MediaRelay). */
+    /** Whether the site page is currently pinned to the viewport (see jsFullscreen). */
+    private var webFullscreen = false
+
+    /** Loopback relay feeding the native player via chain-completing TLS (see MediaRelay). */
     private val relay = MediaRelay()
 
     /** Direct MP4 URLs in watch-page HTML (source elements, JSON-LD, share intents). */
@@ -297,6 +346,7 @@ class PlayerActivity : Activity() {
             runCatching {
                 it.stopPlayback()
                 stage.removeView(it)
+                it.release()
             }
         }
         web?.let {
@@ -361,47 +411,59 @@ class PlayerActivity : Activity() {
         view.webViewClient = client
         view.webChromeClient = chrome
         view.setOnLongClickListener { true }
+        // A touch is the phone's way of summoning the D-pad control bar; the
+        // event still reaches the page so the site's own player keeps working.
+        view.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_DOWN && !controlsShown && !qualityShown) {
+                showControls(takeFocus = false)
+            }
+            false
+        }
         stage.removeAllViews()
         stage.addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         web = view
         return view
     }
 
-    private fun ensureNative(): VideoView {
+    private fun ensureNative(): NativeVideoView {
         video?.let { return it }
-        val view = VideoView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            isFocusable = false
-            isFocusableInTouchMode = false
-            setOnPreparedListener { player ->
-                main.removeCallbacks(prepareTimeout)
-                Diag.count("player.native.prepared")
-                player.setScreenOnWhilePlaying(true)
-                val target = if (startMs >= Playback.MIN_RESUME_MS) startMs else 0L
-                if (target > 0) {
-                    this@apply.seekTo(target.toInt())
-                    toast("متابعة من ${Playback.clock(target)}")
-                }
-                this@apply.start()
-                playbackState = "playing"
-                if (controlsShown) updatePlayLabel()
-                hideOverlay()
-                startHeartbeat()
+        val view = NativeVideoView(this)
+        view.setBackgroundColor(Color.BLACK)
+        view.isFocusable = false
+        view.isFocusableInTouchMode = false
+        view.setOnPreparedListener { player ->
+            main.removeCallbacks(prepareTimeout)
+            Diag.count("player.native.prepared")
+            Diag.log(
+                "player",
+                "native prepared ${player.videoWidth}x${player.videoHeight} " +
+                    "dur=${player.duration}"
+            )
+            player.setScreenOnWhilePlaying(true)
+            val target = if (startMs >= Playback.MIN_RESUME_MS) startMs else 0L
+            if (target > 0) {
+                view.seekTo(target.toInt())
+                toast("متابعة من ${Playback.clock(target)}")
             }
-            setOnCompletionListener {
-                playbackState = "paused"
-                lastPosMs = it.duration.toLong()
-                lastDurMs = it.duration.toLong()
-                updatePlayLabel()
-                persistProgress()
-            }
-            setOnErrorListener { _, what, extra ->
-                main.removeCallbacks(prepareTimeout)
-                Diag.count("player.native.error")
-                Diag.important("player", "native error what=$what extra=$extra")
-                handleNativeFailure()
-                true
-            }
+            view.start()
+            playbackState = "playing"
+            if (controlsShown) updatePlayLabel()
+            hideOverlay()
+            startHeartbeat()
+        }
+        view.setOnCompletionListener { player ->
+            playbackState = "paused"
+            lastPosMs = player.duration.toLong()
+            lastDurMs = player.duration.toLong()
+            updatePlayLabel()
+            persistProgress()
+        }
+        view.setOnErrorListener { _, what, extra ->
+            main.removeCallbacks(prepareTimeout)
+            Diag.count("player.native.error")
+            Diag.important("player", "native error what=$what extra=$extra")
+            handleNativeFailure()
+            true
         }
         stage.removeAllViews()
         stage.addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -416,6 +478,7 @@ class PlayerActivity : Activity() {
         video?.let {
             runCatching { it.stopPlayback() }
             stage.removeView(it)
+            runCatching { it.release() }
         }
         video = null
         ensureWeb()
@@ -578,7 +641,7 @@ class PlayerActivity : Activity() {
         playSourceInternal(view, source, target)
     }
 
-    private fun playSourceInternal(view: VideoView, source: VideoSource, referer: String) {
+    private fun playSourceInternal(view: NativeVideoView, source: VideoSource, referer: String) {
         showLoading("جارٍ تحميل الفيديو… (${source.label})")
         main.removeCallbacks(prepareTimeout)
         view.stopPlayback()
@@ -675,6 +738,7 @@ class PlayerActivity : Activity() {
 
     private fun currentLoadStarted() {
         inError = false
+        webFullscreen = false
         blockedThisLoad = 0
         filterActive = app.prefs.adFilterEnabled &&
             !app.prefs.adFilterAutoDisabled &&
@@ -825,17 +889,35 @@ class PlayerActivity : Activity() {
     private fun injectPlayerCss(view: WebView) {
         val css = CSS.replace("'", "\\'").replace("\n", "")
         view.evaluateJavascript(
-            "(function(){try{if(document.getElementById('akwam-tv-style'))return;" +
+            "(function(){try{if(!document.getElementById('akwam-tv-style')){" +
                 "var s=document.createElement('style');s.id='akwam-tv-style';" +
                 "s.textContent='$css';document.head.appendChild(s);" +
                 "var v=document.querySelector('video');if(v){v.setAttribute('playsinline','');" +
                 "v.controls=true;try{v.play();}catch(e){}" +
                 "if(v.readyState<2){v.addEventListener('canplay',function(){" +
                 "try{v.play();}catch(e){}},{once:true});}}" +
-                "document.documentElement.style.background='#000';" +
+                "document.documentElement.style.background='#000';}" +
                 "}catch(e){}})()",
             null
         )
+        // The site's layout settles a moment after load (Plyr wraps the video,
+        // ads reserve space); pin the video to the viewport again afterwards.
+        applyWebFullscreen(view)
+        view.postDelayed(
+            { if (!destroyed) runCatching { applyWebFullscreen(view) } },
+            1_200
+        )
+    }
+
+    private fun applyWebFullscreen(view: WebView) {
+        view.evaluateJavascript(jsFullscreen(1)) { raw ->
+            if (!destroyed) webFullscreen = raw?.trim()?.trim('"') == "on"
+        }
+    }
+
+    private fun exitWebFullscreen() {
+        webFullscreen = false
+        web?.evaluateJavascript(jsFullscreen(0), null)
     }
 
     // --------------------------------------------------------------- failures
@@ -1086,6 +1168,7 @@ class PlayerActivity : Activity() {
             customView != null -> hideCustomView()
             qualityShown -> hideQualityPanel()
             controlsShown -> hideControls()
+            webFullscreen && mode == MODE_WEB -> exitWebFullscreen()
             else -> {
                 persistProgress()
                 pausePlayback()
@@ -1154,9 +1237,18 @@ class PlayerActivity : Activity() {
             toast("المشغّل المدمج يعرض الفيديو بملء الشاشة دائمًا")
             return
         }
-        web?.evaluateJavascript(JS_FULLSCREEN) { raw ->
-            if (!destroyed && raw != null && raw.contains("none")) {
-                toast("الموقع لا يوفّر ملء الشاشة برمجيًا")
+        // The page is already pinned to the viewport on load; the button is
+        // idempotent so a stray press can never shrink the video. BACK leaves
+        // the pinned view and returns to the page.
+        web?.evaluateJavascript(jsFullscreen(1)) { raw ->
+            if (destroyed) return@evaluateJavascript
+            val state = raw?.trim()?.trim('"')
+            when (state) {
+                "on" -> {
+                    webFullscreen = true
+                    toast("ملء الشاشة (BACK للخروج)")
+                }
+                else -> toast("لم نجد الفيديو على الصفحة")
             }
         }
     }

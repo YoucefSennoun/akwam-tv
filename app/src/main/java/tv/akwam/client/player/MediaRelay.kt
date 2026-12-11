@@ -13,7 +13,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Loopback HTTP relay that feeds the native [android.widget.VideoView]
+ * Loopback HTTP relay that feeds the native [NativeVideoView]
  * player from indirect hosts whose TLS the platform media stack rejects
  * (see [ChainTls]).
  *
